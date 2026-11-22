@@ -23,7 +23,7 @@ So I built something smaller. It's open source (MIT) and runs on free plans, so 
 
 - A free trial (30 days by default) that counts down on the Mac. Reinstalling the app doesn't restart it.
 - Checkout through a Stripe Payment Link. Buyers pay in their own browser with Apple Pay, Google Pay, or a card, and the app unlocks itself.
-- One purchase works on 2 Macs (you can set anywhere from 1 to 64). Buyers can deactivate a Mac to move the license to another one (by default up to 2 moves per year).
+- One purchase works on 2 Macs (you can set anywhere from 1 to 64, and sell multi-seat team packs alongside personal licenses on the same Worker via `PAYMENT_LINK_MAX_SEATS`). Buyers can deactivate a Mac to move the license to another one (by default up to each license's seat count per year).
 - Once unlocked, the app works offline for good. It never checks the license again.
 - A buyer who loses their key types their purchase email into the app and gets the key emailed to them.
 - A refunded purchase can't unlock any more Macs. You can also list it in your signed update file so that copy stops seeing updates (or locks again, if you choose).
@@ -96,7 +96,7 @@ npx wrangler -c worker/wrangler.jsonc secret put STRIPE_SECRET_KEY
 npx wrangler -c worker/wrangler.jsonc secret put STRIPE_ALLOWED_PAYMENT_LINKS
 ```
 
-For local `wrangler dev`, copy [`worker/.dev.vars.example`](worker/.dev.vars.example) to `worker/.dev.vars`.
+For local `wrangler dev`, copy [`worker/.dev.vars.example`](worker/.dev.vars.example) to `worker/.dev.vars`. To sell multi-seat packs (such as 5-seat or 10-seat team licenses) alongside personal licenses on the same Worker, set `"PAYMENT_LINK_MAX_SEATS": "plink_team10:10,plink_corp25:25"` in `worker/wrangler.jsonc` `"vars"` (and include those `plink_...` IDs in `STRIPE_ALLOWED_PAYMENT_LINKS`); when `SEAT_RELEASES_PER_YEAR` is left unset, each license's yearly release cap defaults to its own seat count.
 
 ### 4. Add SeatStamp to your app
 
@@ -157,7 +157,7 @@ SwiftUI and AppKit settings views, deep links, update downloads, and a Node/Elec
 **What it defends against**
 - Key generators: only your Worker holds the signing key. The app holds the public key, which can check a pass but can't create one.
 - Unpaid, test-mode, refunded, and disputed orders: the Worker checks Stripe before it signs a pass for a new Mac.
-- Sharing one key widely: one purchase reaches at most `MAX_SEATS + SEAT_RELEASES_PER_YEAR` Macs per year.
+- Sharing one key widely: one purchase reaches at most `maxSeats + SEAT_RELEASES_PER_YEAR` Macs per year (where `maxSeats` comes from `PAYMENT_LINK_MAX_SEATS` or `MAX_SEATS`, and `SEAT_RELEASES_PER_YEAR` defaults to that purchase's `maxSeats`).
 - A hacked Cloudflare account: update files are signed with a second key that stays offline on your Mac, so an attacker can't change the notice or the download.
 
 **What it doesn't defend against**

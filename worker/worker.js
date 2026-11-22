@@ -19,10 +19,17 @@
 //   - Var `TICKET_SCHEME`: Payload scheme in field 0 of signed tickets (default `"SEATSTAMP-V1"`).
 //   - Optional var `TICKET_PREFIX`: Outer token prefix (default `"LK1-"`).
 //   - Optional var `KEY_HASH_DOMAIN`: Prefix hashed with purchase keys for DO names (default `"seatstamp-key-v1|"`).
-//   - Optional var `MAX_SEATS`: Per-license Mac seat cap (default `"2"`).
+//   - Optional var `MAX_SEATS`: Default per-license Mac seat cap (1 to 64, default `"2"`).
+//   - Optional var `PAYMENT_LINK_MAX_SEATS`: Comma-separated `<plink_id>:<seats>` pairs (seats 1 to 64), e.g.
+//     `"plink_team10:10,plink_corp25:25"`, for Payment Links with their own seat cap (such as multi-seat team
+//     packs). Purchases from any other link use `MAX_SEATS`. Resolved from the verified Stripe Checkout Session's
+//     `payment_link` and persisted once in `SeatCoordinator` (`meta.max_seats`) on `/thank-you` or first activation;
+//     subsequent requests read `meta.max_seats` first and fall back to `MAX_SEATS` only for legacy records.
+//     Malformed pairs are ignored. Default: unset.
 //   - Optional var `SEAT_RELEASES_PER_YEAR`: Seat releases (deactivations plus evictions) allowed per purchase per
-//     rolling 365 days, integer 0 to 64 (default: the resolved `MAX_SEATS`). A release over the cap returns
-//     `429 release_limit`.
+//     rolling 365 days, integer 0 to 64. When unset or invalid, defaults to that purchase's resolved seat cap (so a
+//     10-seat pack gets 10 releases/year and a 2-seat purchase gets 2); when explicitly set, that value is used.
+//     A release over the cap returns `429 release_limit`.
 //   - Optional var `THANK_YOU_WINDOW_SECONDS`: Seconds after payment during which `/thank-you` embeds the key (default `"3600"`).
 //   - Optional var `EVICT_OLDEST_SEAT_AFTER_DAYS`: If > 0 (e.g. `"30"`), when all seats are full and the least
 //     recently activated seat has been idle for N days, soft-releases that seat so a user who wiped or replaced
@@ -131,9 +138,55 @@ function resolveMaxSeats(env) {
   return Number.isInteger(n) && n >= 1 && n <= 64 ? n : DEFAULT_MAX_SEATS;
 }
 
-function resolveSeatReleasesPerYear(env) {
-  const n = Number.parseInt(String(env?.SEAT_RELEASES_PER_YEAR ?? ""), 10);
-  return Number.isInteger(n) && n >= 0 && n <= 64 ? n : resolveMaxSeats(env);
+const PAYMENT_LINK_ID_RE = /^plink_[A-Za-z0-9_]{1,200}$/;
+
+/**
+ * Parses `PAYMENT_LINK_MAX_SEATS` (`"plink_team10:10,plink_corp25:25"`) into a Map of Payment Link id to seat cap.
+ * Pairs with a malformed id or a cap outside 1 to 64 are skipped. The first valid pair for a link wins.
+ */
+export function resolvePaymentLinkMaxSeats(env) {
+  const out = new Map();
+  for (const rawPair of String(env?.PAYMENT_LINK_MAX_SEATS ?? "").split(",")) {
+    const parts = rawPair.split(":");
+    if (parts.length !== 2) continue;
+    const link = parts[0].trim();
+    const rawSeats = parts[1].trim();
+    if (!PAYMENT_LINK_ID_RE.test(link) || !/^\d+$/.test(rawSeats)) continue;
+    const seats = Number(rawSeats);
+    if (!Number.isInteger(seats) || seats < 1 || seats > 64 || out.has(link)) continue;
+    out.set(link, seats);
+  }
+  return out;
+}
+
+/** Seat cap for a purchase made through `paymentLink`: its `PAYMENT_LINK_MAX_SEATS` entry, else `MAX_SEATS`. */
+export function seatCapForPaymentLink(env, paymentLink) {
+  const link = typeof paymentLink === "string" ? paymentLink.trim() : "";
+  return resolvePaymentLinkMaxSeats(env).get(link) ?? resolveMaxSeats(env);
+}
+
+// A stored `meta.max_seats` value (1 to 64), or 0 when it is missing or out of range.
+function parseStoredSeatCap(value) {
+  const raw = String(value ?? "").trim();
+  if (!/^\d+$/.test(raw)) return 0;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 1 && n <= 64 ? n : 0;
+}
+
+/**
+ * Seat releases per rolling 365 days for a purchase whose resolved cap is `licenseMaxSeats`.
+ * When `SEAT_RELEASES_PER_YEAR` is explicitly set to an integer 0 to 64, respects that value;
+ * otherwise defaults to `licenseMaxSeats` (falling back to `MAX_SEATS`).
+ */
+export function seatReleasesForCap(env, licenseMaxSeats) {
+  const fallback =
+    Number.isInteger(licenseMaxSeats) && licenseMaxSeats >= 1 && licenseMaxSeats <= 64
+      ? licenseMaxSeats
+      : resolveMaxSeats(env);
+  const raw = String(env?.SEAT_RELEASES_PER_YEAR ?? "").trim();
+  if (!/^\d+$/.test(raw)) return fallback;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 0 && n <= 64 ? n : fallback;
 }
 
 function resolveThankYouWindowSeconds(env) {
@@ -300,12 +353,12 @@ function getRecentValidCached(keyHash) {
   return entry;
 }
 
-function rememberRecentValidKey(keyHash, createdSec = 0, clientReferenceId = "") {
+function rememberRecentValidKey(keyHash, createdSec = 0, clientReferenceId = "", paymentLink = "") {
   negativeKeyCache.delete(keyHash);
   setBoundedCache(
     recentValidSessionCache,
     keyHash,
-    { expiresAt: Date.now() + RECENT_VALID_TTL_MS, createdSec, clientReferenceId },
+    { expiresAt: Date.now() + RECENT_VALID_TTL_MS, createdSec, clientReferenceId, paymentLink },
     RECENT_VALID_MAX
   );
 }
@@ -700,7 +753,8 @@ async function resolveStripeDisputes(paymentIntentId, env) {
 // Returns `true` (valid), `false` (invalid/refunded/lost dispute), `"pending"` (payment not settled yet; never cached),
 // `"payment_disputed"` (a dispute is still open; never cached),
 // `"rate_limited"`, or `null` (upstream error).
-// When `outMeta` is passed, populates `outMeta.createdSec`, `outMeta.customerEmail`, and `outMeta.clientReferenceId` in memory.
+// When `outMeta` is passed, populates `outMeta.createdSec`, `outMeta.customerEmail`, `outMeta.clientReferenceId`, and
+// `outMeta.paymentLink` (the session's `plink_...` id, or "") in memory.
 async function verifyKeyWithStore(key, keyHash, env, { bypassRecentValidCache = false, outMeta = null } = {}) {
   const kind = classifyKeyFormat(key, env);
   if (kind === "invalid") return false;
@@ -714,6 +768,7 @@ async function verifyKeyWithStore(key, keyHash, env, { bypassRecentValidCache = 
       if (outMeta && typeof outMeta === "object") {
         outMeta.createdSec = cached.createdSec || 0;
         outMeta.clientReferenceId = cached.clientReferenceId || "";
+        outMeta.paymentLink = cached.paymentLink || "";
       }
       return true;
     }
@@ -783,13 +838,15 @@ async function verifyKeyWithStore(key, keyHash, env, { bypassRecentValidCache = 
       typeof session.client_reference_id === "string"
         ? session.client_reference_id.trim()
         : "";
+    const paymentLink = typeof session.payment_link === "string" ? session.payment_link.trim() : "";
     if (outMeta && typeof outMeta === "object") {
       outMeta.createdSec = createdSec;
       outMeta.customerEmail = customerEmail;
       outMeta.clientReferenceId = clientReferenceId;
+      outMeta.paymentLink = paymentLink;
     }
 
-    if (keyHash) rememberRecentValidKey(keyHash, createdSec, clientReferenceId);
+    if (keyHash) rememberRecentValidKey(keyHash, createdSec, clientReferenceId, paymentLink);
     return true;
   }
 
@@ -895,15 +952,20 @@ async function findStripeSessionByHandoff(handoffToken, keyHashDomain, env) {
   return "";
 }
 
-function renderLicenseEmailHtml({ appName, linkFor, maxSeats, keys, heading, intro, footer }) {
+// `capFor(id)` (optional) gives each key's own seat cap. When every key has the same cap the email reads exactly as
+// with a single `maxSeats`; when caps differ, each key block carries its own "(up to N Macs)" label.
+function renderLicenseEmailHtml({ appName, linkFor, maxSeats, keys, heading, intro, footer, capFor = null }) {
   const safeAppName = escapeHtml(appName);
+  const caps = keys.map((id) => (capFor ? Number(capFor(id)) : Number(maxSeats)));
+  const uniformCap = caps.every((c) => c === caps[0]) ? caps[0] ?? Number(maxSeats) : null;
   const keyBlocks = keys
-    .map((id) => {
+    .map((id, i) => {
       const safeId = escapeHtml(id);
       const safeDeepLink = escapeHtml(linkFor(id));
+      const label = uniformCap === null ? `License Key (up to ${caps[i]} Macs)` : "License Key";
       return (
         `<div style="margin:16px 0;padding:16px;background:#f5f5f7;border:1px solid #e5e5ea;border-radius:10px;">` +
-        `<div style="font-size:12px;font-weight:600;color:#6e6e73;margin-bottom:6px;">License Key</div>` +
+        `<div style="font-size:12px;font-weight:600;color:#6e6e73;margin-bottom:6px;">${label}</div>` +
         `<div style="font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:12.5px;` +
         `line-height:1.45;word-break:break-all;background:#ffffff;border:1px solid #d1d1d6;border-radius:7px;` +
         `padding:10px 12px;color:#1d1d1f;user-select:all;">${safeId}</div>` +
@@ -931,7 +993,7 @@ function renderLicenseEmailHtml({ appName, linkFor, maxSeats, keys, heading, int
     `<b>${safeAppName} &rsaquo; Settings &rsaquo; Enter License Key</b>.` +
     `</p>` +
     `<p style="margin:8px 0 0;font-size:12.5px;line-height:1.5;color:#6e6e73;">` +
-    `Valid on up to ${Number(maxSeats)} Macs. ${escapeHtml(footer)}` +
+    `${uniformCap === null ? "Each key works on the number of Macs shown with it." : `Valid on up to ${uniformCap} Macs.`} ${escapeHtml(footer)}` +
     `</p>` +
     `</td></tr></table></body></html>`
   );
@@ -939,10 +1001,10 @@ function renderLicenseEmailHtml({ appName, linkFor, maxSeats, keys, heading, int
 
 // Returns true only when the email provider answers with a 2xx status; false for any other status, a thrown
 // fetch, a timeout, or missing configuration. Every attempt for one key carries the same `Idempotency-Key`.
-async function sendBackupEmail(recipientEmail, sessionId, keyHash, env, origin) {
+async function sendBackupEmail(recipientEmail, sessionId, keyHash, env, origin, seatCap = 0) {
   if (!recipientEmail || !env.RESEND_API_KEY || !env.RECEIPT_FROM_EMAIL) return false;
   const appName = resolveAppName(env);
-  const maxSeats = resolveMaxSeats(env);
+  const maxSeats = Number.isInteger(seatCap) && seatCap >= 1 ? seatCap : resolveMaxSeats(env);
   const linkFor = (id) => activationPageLink(env, origin, id);
   const deepLink = linkFor(sessionId);
   const text =
@@ -1022,6 +1084,7 @@ async function listValidSessionIdsForEmail(emailVariant, env, { slotTaken = fals
     return { ids: [], recipient: "", failure: "upstream" };
   }
   const ids = [];
+  const paymentLinks = {};
   let recipient = "";
   for (const session of Array.isArray(payload?.data) ? payload.data : []) {
     if (ids.length >= RECOVER_MAX_KEYS_PER_EMAIL) break;
@@ -1030,11 +1093,12 @@ async function listValidSessionIdsForEmail(emailVariant, env, { slotTaken = fals
     if (verdict === "disputed") verdict = await resolveStripeDisputes(session.payment_intent && session.payment_intent.id, env);
     if (verdict !== true) continue;
     ids.push(session.id);
+    paymentLinks[session.id] = typeof session.payment_link === "string" ? session.payment_link.trim() : "";
     if (!recipient && typeof session.customer_details?.email === "string") {
       recipient = session.customer_details.email.trim();
     }
   }
-  return { ids, recipient, failure: null };
+  return { ids, recipient, failure: null, paymentLinks };
 }
 
 // Off-path recovery job: look up the buyer's paid sessions and send one consolidated email. Runs inside
@@ -1050,14 +1114,14 @@ async function runEmailRecovery({ trimmedEmail, lowerEmail, emailHmac, nowMs, or
       // The 15-minute alarm still clears the cooldown.
     }
   };
-  let { ids, recipient, failure } = await listValidSessionIdsForEmail(lowerEmail, env, { slotTaken: true });
+  let { ids, recipient, failure, paymentLinks = {} } = await listValidSessionIdsForEmail(lowerEmail, env, { slotTaken: true });
   let anyFailure = Boolean(failure);
   if (ids.length === 0) {
     // Stripe matches case-sensitively. Try the exact typed casing, or a capitalized first letter for
     // iOS auto-capitalized checkouts, but only one extra call.
     const fallback = trimmedEmail !== lowerEmail ? trimmedEmail : lowerEmail[0].toUpperCase() + lowerEmail.slice(1);
     if (fallback !== lowerEmail) {
-      ({ ids, recipient, failure } = await listValidSessionIdsForEmail(fallback, env));
+      ({ ids, recipient, failure, paymentLinks = {} } = await listValidSessionIdsForEmail(fallback, env));
       if (failure) anyFailure = true;
     }
   }
@@ -1068,18 +1132,48 @@ async function runEmailRecovery({ trimmedEmail, lowerEmail, emailHmac, nowMs, or
 
   const appName = resolveAppName(env);
   const maxSeats = resolveMaxSeats(env);
+  const keyHashDomain = resolveKeyHashDomain(env);
+  const caps = {};
+  await Promise.all(
+    ids.map(async (id) => {
+      let persisted = null;
+      if (env.SEAT_DO) {
+        try {
+          const keyHash = await sha256Hex(keyHashDomain + id);
+          const stub = env.SEAT_DO.get(env.SEAT_DO.idFromName("lic:" + keyHash));
+          persisted = await stub.readStoredMaxSeats();
+        } catch {
+          persisted = null;
+        }
+      }
+      caps[id] =
+        Number.isInteger(persisted) && persisted >= 1 && persisted <= 64
+          ? persisted
+          : seatCapForPaymentLink(env, paymentLinks[id]);
+    })
+  );
+  const capFor = (id) => caps[id] ?? maxSeats;
+  const mixedCaps = ids.some((id) => capFor(id) !== capFor(ids[0]));
   const linkFor = (id) => activationPageLink(env, origin, id);
   const keyLines = ids
-    .map((id) => `License key: ${id}\nOne-click activation: ${linkFor(id)}\n`)
+    .map((id) =>
+      mixedCaps
+        ? `License key (up to ${capFor(id)} Macs): ${id}\nOne-click activation: ${linkFor(id)}\n`
+        : `License key: ${id}\nOne-click activation: ${linkFor(id)}\n`
+    )
     .join("\n");
+  const capSentence = mixedCaps
+    ? "Each key works on the number of Macs shown with it."
+    : `Each key works on up to ${capFor(ids[0])} Macs.`;
   const text =
     `Here ${ids.length === 1 ? "is the license key" : "are the license keys"} for ${appName} linked to this email address.\n\n` +
     `${keyLines}\n` +
-    `Each key works on up to ${maxSeats} Macs. If you did not request this, you can ignore this message.\n`;
+    `${capSentence} If you did not request this, you can ignore this message.\n`;
   const html = renderLicenseEmailHtml({
     appName,
     linkFor,
     maxSeats,
+    capFor,
     keys: ids,
     heading: `Your ${appName} ${ids.length === 1 ? "License Key" : "License Keys"}`,
     intro:
@@ -1137,7 +1231,7 @@ async function mintSeatTicket(tag, seat, env, revokedBeforeFloor = 0, clientMinI
 //
 // Schema (v2):
 //   meta  (key TEXT PK, value TEXT): `tag`, `verified_at`, `key_hash`, `revoked_before`, `email_claimed_at`, `email_attempts`,
-//         `release_log` (JSON array of unix seconds), `last_evicted_at` (unix seconds)
+//         `release_log` (JSON array of unix seconds), `last_evicted_at` (unix seconds), `max_seats` (1..64)
 //   seats (seat TEXT PK, created_at INTEGER, deactivated_at INTEGER NULL, last_seen_at INTEGER NULL)
 //         `seat` is the seat code as sent, or its HMAC with `SEAT_PEPPER` when that secret is set.
 //
@@ -1200,15 +1294,32 @@ export class SeatCoordinator extends DurableObject {
       .exec(`SELECT seat FROM seats WHERE deactivated_at IS NULL ORDER BY COALESCE(last_seen_at, created_at) ASC`)
       .toArray();
     const seats = seatRows.map((r) => String(r.seat));
-    if (!meta.tag && seats.length === 0 && !meta.email_claimed_at) return null;
+    const storedMaxSeats = parseStoredSeatCap(meta.max_seats);
+    if (!meta.tag && seats.length === 0 && !meta.email_claimed_at && !storedMaxSeats) return null;
     return {
       tag: normalizeTag(meta.tag || ""),
       verifiedAt: Number(meta.verified_at) || 0,
       keyHash: meta.key_hash || "",
       revokedBefore: Number(meta.revoked_before) || 0,
       emailClaimedAt: Number(meta.email_claimed_at) || 0,
+      // `max_seats` is written once when the purchase is verified. Legacy records have none and fall back to `MAX_SEATS`.
+      storedMaxSeats,
+      maxSeats: storedMaxSeats || resolveMaxSeats(this.env),
       seats,
     };
+  }
+
+  /**
+   * Read-only lookup of this purchase's persisted `meta.max_seats` (`1..64`), or `null` when the DO has no schema
+   * or was created before `max_seats` existed. Never creates SQLite tables on an untouched DO.
+   */
+  async readStoredMaxSeats() {
+    return this._enqueue(() => {
+      if (!this._hasSchema()) return null;
+      const rows = this.sql.exec(`SELECT value FROM meta WHERE key = 'max_seats' LIMIT 1`).toArray();
+      const stored = rows.length ? parseStoredSeatCap(rows[0].value) : 0;
+      return stored > 0 ? stored : null;
+    });
   }
 
   _readRevokedBefore() {
@@ -1243,7 +1354,7 @@ export class SeatCoordinator extends DurableObject {
   }
 
   // Returns the least recently activated active seat when it may be evicted now, otherwise null.
-  _evictionCandidate(nowMs) {
+  _evictionCandidate(nowMs, maxSeats = this._seatCap()) {
     const evictOldestAfterMs = resolveEvictOldestAfterMs(this.env);
     if (evictOldestAfterMs <= 0) return null;
     const nowSec = Math.floor(nowMs / 1000);
@@ -1260,47 +1371,72 @@ export class SeatCoordinator extends DurableObject {
       const lastEvictedAt = Number(lastRows[0].value) || 0;
       if (nowSec - lastEvictedAt < Math.floor(evictOldestAfterMs / 1000)) return null;
     }
-    if (this._readReleasesInWindow(nowSec).length >= resolveSeatReleasesPerYear(this.env)) return null;
+    if (this._readReleasesInWindow(nowSec).length >= seatReleasesForCap(this.env, maxSeats)) return null;
     return victim;
   }
 
+  // This purchase's seat cap: the stored `max_seats`, or `MAX_SEATS` for a record that has none yet.
+  _seatCap() {
+    if (!this._hasSchema()) return resolveMaxSeats(this.env);
+    const rows = this.sql.exec(`SELECT value FROM meta WHERE key = 'max_seats'`).toArray();
+    return (rows.length && parseStoredSeatCap(rows[0].value)) || resolveMaxSeats(this.env);
+  }
+
   /**
-   * Returns current active seat count for `/thank-you` and atomically claims the backup email slot
-   * (`meta.email_claimed_at`) when `wantEmail` is true, the slot is free, and fewer than `EMAIL_MAX_ATTEMPTS`
-   * sends were tried (`meta.email_attempts`). Never stores the email address in SQLite.
+   * Returns current active seat count and resolved `maxSeats` for `/thank-you`, persists `meta.max_seats` once
+   * when `resolvedMaxSeats` comes from a verified Stripe session and is not yet stored, and atomically claims
+   * the backup email slot (`meta.email_claimed_at`) when `wantEmail` is true, the slot is free, and fewer than
+   * `EMAIL_MAX_ATTEMPTS` sends were tried (`meta.email_attempts`). Never stores the email address in SQLite.
    */
-  async inspectAndClaimThankYou({ keyHash, tag, wantEmail }) {
+  async inspectAndClaimThankYou({ keyHash, tag, wantEmail, resolvedMaxSeats = 0 }) {
     return this._enqueue(() => {
       const record = this._readRecord();
       const activeSeats = record ? record.seats.length : 0;
-      if (!wantEmail) {
-        return { activeSeats, claimedEmailSlot: false };
-      }
-      if (record && record.emailClaimedAt > 0) {
-        return { activeSeats, claimedEmailSlot: false };
+      const incomingCap = parseStoredSeatCap(resolvedMaxSeats);
+      let maxSeats = record && record.storedMaxSeats ? record.storedMaxSeats : incomingCap || resolveMaxSeats(this.env);
+      const needPersistCap = (!record || !record.storedMaxSeats) && incomingCap > 0;
+      const needClaimEmail = Boolean(wantEmail) && !(record && record.emailClaimedAt > 0);
+      if (!needPersistCap && !needClaimEmail) {
+        return { activeSeats, maxSeats, claimedEmailSlot: false };
       }
       const nowSec = Math.floor(Date.now() / 1000);
       let claimedEmailSlot = false;
       this.ctx.storage.transactionSync(() => {
         this._ensureSchema();
-        const existing = this.sql
-          .exec(`SELECT 1 AS ok FROM meta WHERE key = 'email_claimed_at' LIMIT 1`)
-          .toArray();
-        const attemptRows = this.sql.exec(`SELECT value FROM meta WHERE key = 'email_attempts'`).toArray();
-        const attempts = attemptRows.length ? Number(attemptRows[0].value) || 0 : 0;
-        if (existing.length === 0 && attempts < EMAIL_MAX_ATTEMPTS) {
-          this.sql.exec(`INSERT INTO meta (key, value) VALUES ('email_claimed_at', ?)`, String(nowSec));
-          this.sql.exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('email_attempts', ?)`, String(attempts + 1));
+        const existingCapRows = this.sql.exec(`SELECT value FROM meta WHERE key = 'max_seats' LIMIT 1`).toArray();
+        const existingCap = existingCapRows.length ? parseStoredSeatCap(existingCapRows[0].value) : 0;
+        if (existingCap > 0) {
+          maxSeats = existingCap;
+        } else if (needPersistCap) {
+          this.sql.exec(`INSERT INTO meta (key, value) VALUES ('max_seats', ?)`, String(incomingCap));
+          maxSeats = incomingCap;
           if (!record || !record.tag) {
             this.sql.exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('tag', ?)`, normalizeTag(tag));
           }
           if (!record || !record.keyHash) {
             this.sql.exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('key_hash', ?)`, keyHash);
           }
-          claimedEmailSlot = true;
+        }
+        if (needClaimEmail) {
+          const existing = this.sql
+            .exec(`SELECT 1 AS ok FROM meta WHERE key = 'email_claimed_at' LIMIT 1`)
+            .toArray();
+          const attemptRows = this.sql.exec(`SELECT value FROM meta WHERE key = 'email_attempts'`).toArray();
+          const attempts = attemptRows.length ? Number(attemptRows[0].value) || 0 : 0;
+          if (existing.length === 0 && attempts < EMAIL_MAX_ATTEMPTS) {
+            this.sql.exec(`INSERT INTO meta (key, value) VALUES ('email_claimed_at', ?)`, String(nowSec));
+            this.sql.exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('email_attempts', ?)`, String(attempts + 1));
+            if (!record || !record.tag) {
+              this.sql.exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('tag', ?)`, normalizeTag(tag));
+            }
+            if (!record || !record.keyHash) {
+              this.sql.exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('key_hash', ?)`, keyHash);
+            }
+            claimedEmailSlot = true;
+          }
         }
       });
-      return { activeSeats, claimedEmailSlot };
+      return { activeSeats, maxSeats, claimedEmailSlot };
     });
   }
 
@@ -1565,8 +1701,8 @@ export class SeatCoordinator extends DurableObject {
 
   async _mutateExclusive({ action, rawKey, keyHash, seat, storedSeat: storedSeatParam, tag, ticketTag, ticketIssued, clientMinIssued = 0 }) {
     const storedSeat = storedSeatParam || seat;
-    const maxSeats = resolveMaxSeats(this.env);
     let record = this._readRecord();
+    let maxSeats = record ? record.maxSeats : resolveMaxSeats(this.env);
 
     if (action === "deactivate") {
       if (!record || (!record.tag && record.seats.length === 0)) {
@@ -1593,7 +1729,7 @@ export class SeatCoordinator extends DurableObject {
           .toArray();
         if (active.length > 0) {
           const used = this._readReleasesInWindow(nowSec);
-          const budget = resolveSeatReleasesPerYear(this.env);
+          const budget = seatReleasesForCap(this.env, maxSeats);
           if (used.length >= budget) {
             releaseLimitRetryAfterSec =
               budget === 0 ? RELEASE_WINDOW_SEC : Math.max(1, used[used.length - budget] + RELEASE_WINDOW_SEC - nowSec);
@@ -1617,7 +1753,7 @@ export class SeatCoordinator extends DurableObject {
 
     const now = Date.now();
     const isExistingSeat = Boolean(record && (record.seats.includes(storedSeat) || record.seats.includes(seat)));
-    const canEvictOldest = Boolean(record) && this._evictionCandidate(now) !== null;
+    let canEvictOldest = Boolean(record) && this._evictionCandidate(now, maxSeats) !== null;
 
     if (record && !isExistingSeat && record.seats.length >= maxSeats && !canEvictOldest && now - record.verifiedAt <= REVERIFY_TTL_MS) {
       return { status: 409, body: { error: "seat_limit_reached", maxSeats } };
@@ -1625,11 +1761,21 @@ export class SeatCoordinator extends DurableObject {
 
     const needsStoreCheck = !record || record.verifiedAt === 0 || !isExistingSeat || now - record.verifiedAt > REVERIFY_TTL_MS;
     let updatedVerifiedAt = record ? record.verifiedAt : 0;
+    // Persisted once when Stripe confirms the purchase (`meta.max_seats`). Existing records keep their stored cap
+    // so changing `PAYMENT_LINK_MAX_SEATS` later never retroactively shrinks an already-issued license.
+    let capToStore = null;
 
     if (needsStoreCheck) {
+      const verifyMeta = { createdSec: 0, customerEmail: "", clientReferenceId: "", paymentLink: "" };
       const valid = await verifyKeyWithStore(rawKey, keyHash, this.env, {
         bypassRecentValidCache: Boolean(record && record.verifiedAt > 0),
+        outMeta: verifyMeta,
       });
+      if (valid === true && (!record || !record.storedMaxSeats)) {
+        capToStore = seatCapForPaymentLink(this.env, verifyMeta.paymentLink);
+        maxSeats = capToStore;
+        canEvictOldest = Boolean(record) && this._evictionCandidate(now, maxSeats) !== null;
+      }
 
       if (valid === "rate_limited") {
         return { status: 429, retryAfter: 10, body: { error: "rate_limited" } };
@@ -1692,7 +1838,7 @@ export class SeatCoordinator extends DurableObject {
       const alreadyIn = rows.some((r) => String(r.seat) === storedSeat);
 
       if (!alreadyIn && rows.length >= maxSeats) {
-        const victim = this._evictionCandidate(now);
+        const victim = this._evictionCandidate(now, maxSeats);
         if (victim !== null) {
           this.sql.exec(`UPDATE seats SET deactivated_at = ? WHERE seat = ?`, nowSec, String(victim.seat));
           revokedBefore = Math.max(this._readRevokedBefore(), nowSec);
@@ -1721,6 +1867,9 @@ export class SeatCoordinator extends DurableObject {
       }
       this.sql.exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('tag', ?)`, effectiveTag);
       this.sql.exec(`INSERT OR REPLACE INTO meta (key, value) VALUES ('key_hash', ?)`, keyHash);
+      if (capToStore !== null) {
+        this.sql.exec(`INSERT OR IGNORE INTO meta (key, value) VALUES ('max_seats', ?)`, String(capToStore));
+      }
       this.sql.exec(
         `INSERT OR REPLACE INTO meta (key, value) VALUES ('verified_at', ?)`,
         String(updatedVerifiedAt || now)
@@ -1845,12 +1994,12 @@ function renderOpenPage(env) {
   });
 }
 
-function renderThankYouPage(licenseKey, env, orderTag = "") {
+function renderThankYouPage(licenseKey, env, orderTag = "", seatCap = 0) {
   const safeKey = (licenseKey || "").replace(/[^A-Za-z0-9_.-]/g, "");
   const appNameRaw = resolveAppName(env);
   const appNameHtml = escapeHtml(appNameRaw);
   const urlScheme = resolveAppUrlScheme(env);
-  const maxSeats = resolveMaxSeats(env);
+  const maxSeats = Number.isInteger(seatCap) && seatCap >= 1 ? seatCap : resolveMaxSeats(env);
   const deepLink = safeKey ? `${urlScheme}://activate?key=${encodeURIComponent(safeKey)}` : `${urlScheme}://activate`;
   const fileSafeSlug = appNameRaw.replace(/[^A-Za-z0-9_-]/g, "") || "App";
   const expiredFallbackText =
@@ -2072,7 +2221,7 @@ export default {
         });
       }
 
-      const outMeta = { createdSec: 0, customerEmail: "", clientReferenceId: "" };
+      const outMeta = { createdSec: 0, customerEmail: "", clientReferenceId: "", paymentLink: "" };
       // The recent-valid cache never holds the email address, so a configured backup email needs a fresh lookup.
       const emailConfigured = Boolean(env.RESEND_API_KEY && env.RECEIPT_FROM_EMAIL);
       const valid = await verifyKeyWithStore(sessionId, keyHash, env, { outMeta, bypassRecentValidCache: emailConfigured });
@@ -2118,7 +2267,9 @@ export default {
         });
       }
 
-      const maxSeats = resolveMaxSeats(env);
+      // Read persisted `meta.max_seats` first on `lic:<keyHash>`; persist `linkMaxSeats` once for a fresh purchase.
+      const linkMaxSeats = seatCapForPaymentLink(env, outMeta.paymentLink);
+      let maxSeats = linkMaxSeats;
       const windowSec = resolveThankYouWindowSeconds(env);
       const nowSec = Math.floor(Date.now() / 1000);
       const expiredByAge = outMeta.createdSec > 0 && nowSec - outMeta.createdSec > windowSec;
@@ -2140,12 +2291,13 @@ export default {
             })()
           : Promise.resolve();
         const [doState] = await Promise.all([
-          stub.inspectAndClaimThankYou({ keyHash, tag: defaultTag, wantEmail }),
+          stub.inspectAndClaimThankYou({ keyHash, tag: defaultTag, wantEmail, resolvedMaxSeats: linkMaxSeats }),
           handoffPromise,
         ]);
         activeSeats = doState.activeSeats;
+        if (Number.isInteger(doState.maxSeats) && doState.maxSeats >= 1) maxSeats = doState.maxSeats;
         if (doState.claimedEmailSlot && outMeta.customerEmail) {
-          const emailPromise = sendBackupEmail(outMeta.customerEmail, sessionId, keyHash, env, url.origin)
+          const emailPromise = sendBackupEmail(outMeta.customerEmail, sessionId, keyHash, env, url.origin, maxSeats)
             .then((sent) => (sent ? undefined : stub.releaseEmailClaim()))
             .catch(() => {});
           if (ctx && typeof ctx.waitUntil === "function") {
@@ -2158,7 +2310,7 @@ export default {
 
       const expiredBySeats = activeSeats >= maxSeats;
       const keyForPage = expiredByAge || expiredBySeats ? "" : sessionId;
-      return renderThankYouPage(keyForPage, env, orderTag);
+      return renderThankYouPage(keyForPage, env, orderTag, maxSeats);
     }
 
     // GET /open#key=cs_live_... : the https target of email buttons. Static; the key stays in the fragment.

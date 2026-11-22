@@ -16,6 +16,7 @@ The Worker keeps all state in one SQLite Durable Object class (`SeatCoordinator`
 | | `meta.email_attempts` | number of backup email send attempts (at most 3) | until the record is wiped |
 | | `meta.release_log` | unix seconds of each seat release in the last 365 days (at most 64 entries) | until the record is wiped |
 | | `meta.last_evicted_at` | unix seconds of the last automatic eviction | until the record is wiped |
+| | `meta.max_seats` | seat cap of this purchase, from its Payment Link (`PAYMENT_LINK_MAX_SEATS`, else `MAX_SEATS`) | until the record is wiped |
 | | `seats.seat` | seat code of each Mac (16 hex), or its HMAC with `SEAT_PEPPER` | active: with the record; released: 30 days |
 | | `seats.created_at` | first activation of that Mac (milliseconds) | with the row |
 | | `seats.deactivated_at` | release time of that Mac (unix seconds), empty while active | with the row |

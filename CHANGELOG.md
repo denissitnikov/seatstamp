@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.1.0] - 2026-11-21
+
+### Server (Cloudflare Worker)
+- Optional `PAYMENT_LINK_MAX_SEATS` var (`"plink_team10:10,plink_corp25:25"`) gives individual Stripe Payment Links their own seat cap (`1..64`) for selling multi-seat packs alongside personal licenses on one Worker; unlisted links fall back to `MAX_SEATS`.
+- Each purchase's resolved `maxSeats` is read from the verified Stripe Checkout Session's `payment_link` and persisted once in `SeatCoordinator` (`meta.max_seats`) on `/thank-you` or first activation. All subsequent activation, checkout-claim, deactivation, idle-seat eviction, `/thank-you`, and key-recovery flows read `meta.max_seats` first (never shrinking if `PAYMENT_LINK_MAX_SEATS` changes later) and fall back to `MAX_SEATS` for legacy `1.0.0` records.
+- When `SEAT_RELEASES_PER_YEAR` is unset (now the shipped default in `worker/wrangler.jsonc`), the rolling 365-day release cap defaults to each purchase's resolved `maxSeats`; setting `SEAT_RELEASES_PER_YEAR` explicitly overrides it (`0..64`).
+- `/thank-you`, backup emails, and recovery emails display each license's resolved `maxSeats`.
+- No wire-format change: tickets, key hashes, Durable Object names, golden vectors, and the Swift package are unchanged.
+
 ## [1.0.0] - 2026-11-13
 
 First public release.

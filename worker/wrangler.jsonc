@@ -51,9 +51,13 @@
     // Keep default "seatstamp-key-v1|" unless passing `--key-hash-domain` to `license-tool` as well.
     "KEY_HASH_DOMAIN": "seatstamp-key-v1|",
     "MAX_SEATS": "2",
+    // Optional per-link seat caps (1 to 64) for multi-seat packs sold alongside personal links.
+    // Unlisted links use MAX_SEATS. Also include team links in STRIPE_ALLOWED_PAYMENT_LINKS when set.
+    // "PAYMENT_LINK_MAX_SEATS": "plink_team10:10,plink_corp25:25",
     // Seat releases (deactivations plus evictions) per purchase per rolling 365 days, 0 to 64.
-    // Unset or invalid: equal to MAX_SEATS. A release over the cap returns `429 release_limit`.
-    "SEAT_RELEASES_PER_YEAR": "2",
+    // Unset (recommended): defaults to each purchase's resolved seat cap (e.g. 10 for a 10-seat pack, 2 for MAX_SEATS=2).
+    // Set explicitly to override with a fixed cap. A release over the cap returns `429 release_limit`.
+    // "SEAT_RELEASES_PER_YEAR": "2",
     "THANK_YOU_WINDOW_SECONDS": "3600",
     "EVICT_OLDEST_SEAT_AFTER_DAYS": "0",
     "APP_NAME": "MyApp",

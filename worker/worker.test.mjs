@@ -28,7 +28,18 @@ export async function resolve(specifier, context, nextResolve) {
   nodeModule.register(`data:text/javascript,${encodeURIComponent(loaderSource)}`);
 }
 
-const { default: worker, SeatCoordinator, classifyKeyFormat, verifySeatTicket, deriveOrderTag, __resetIsolateStateForTests, __exhaustStoreBudgetForTests } = await import("./worker.js");
+const {
+  default: worker,
+  SeatCoordinator,
+  classifyKeyFormat,
+  verifySeatTicket,
+  deriveOrderTag,
+  resolvePaymentLinkMaxSeats,
+  seatCapForPaymentLink,
+  seatReleasesForCap,
+  __resetIsolateStateForTests,
+  __exhaustStoreBudgetForTests,
+} = await import("./worker.js");
 
 // Every test starts from a cold isolate: no shared rate-limit windows, no negative or recent-valid cache bleed.
 test.beforeEach(() => __resetIsolateStateForTests({ ENVIRONMENT: "test" }));
@@ -3392,6 +3403,355 @@ test("43c. /thank-you for a refunded session wipes an existing record", async ()
   const r = await loadThankYouAndWait(env, key, "198.51.100.152");
   assert.equal(r.status, 403);
   assert.equal(stub._hasSchema(), false);
+});
+
+// PAYMENT_LINK_MAX_SEATS: per-Payment-Link seat caps (a team pack next to personal links).
+
+function linkSessionFetch(paymentLink, extra = {}) {
+  return async () =>
+    new Response(JSON.stringify({ ...PAID_SESSION_JSON, payment_link: paymentLink, ...extra }), { status: 200 });
+}
+
+function teamEnv(privB64, paymentLink, extra = {}) {
+  return makePaidEnv(privB64, {
+    STRIPE_ALLOWED_PAYMENT_LINKS: "plink_personal,plink_team10",
+    PAYMENT_LINK_MAX_SEATS: "plink_team10:10",
+    __TEST_FETCH: linkSessionFetch(paymentLink),
+    ...extra,
+  });
+}
+
+function seatHex(i) {
+  return (0x1000000000000000n + BigInt(i) * 0x1111n).toString(16).slice(0, 16);
+}
+
+async function licStubFor(env, key) {
+  return env.SEAT_DO.get("lic:" + (await sha256HexTest("seatstamp-key-v1|" + key)));
+}
+
+test("46a. PAYMENT_LINK_MAX_SEATS parsing", () => {
+  assert.deepEqual([...resolvePaymentLinkMaxSeats({}).entries()], []);
+  assert.deepEqual([...resolvePaymentLinkMaxSeats({ PAYMENT_LINK_MAX_SEATS: "" }).entries()], []);
+  assert.deepEqual([...resolvePaymentLinkMaxSeats({ PAYMENT_LINK_MAX_SEATS: "   " }).entries()], []);
+  assert.deepEqual(
+    [
+      ...resolvePaymentLinkMaxSeats({
+        PAYMENT_LINK_MAX_SEATS: " plink_team10 : 10 , plink_corp25:25 , plink_solo:1 , plink_max:64 ",
+      }).entries(),
+    ],
+    [
+      ["plink_team10", 10],
+      ["plink_corp25", 25],
+      ["plink_solo", 1],
+      ["plink_max", 64],
+    ]
+  );
+  const messy = resolvePaymentLinkMaxSeats({
+    PAYMENT_LINK_MAX_SEATS:
+      "plink_zero:0,plink_big:65,notalink:4,plink_neg:-1,plink_frac:2.5,plink_unit:10seats," +
+      "https://buy.stripe.com/test:10,plink_two:5:extra,:3,plink_empty:,plink_ok:3,plink_ok:9,plink_bad id:4",
+  });
+  assert.deepEqual([...messy.entries()], [["plink_ok", 3]], "malformed pairs are skipped; the first valid pair for a link wins");
+  assert.equal(seatCapForPaymentLink({ PAYMENT_LINK_MAX_SEATS: "plink_team10:10" }, "plink_team10"), 10);
+  assert.equal(seatCapForPaymentLink({ PAYMENT_LINK_MAX_SEATS: "plink_team10:10" }, "  plink_team10 "), 10);
+  assert.equal(seatCapForPaymentLink({ PAYMENT_LINK_MAX_SEATS: "plink_team10:10" }, "plink_personal"), 2);
+  assert.equal(seatCapForPaymentLink({ PAYMENT_LINK_MAX_SEATS: "plink_team10:10", MAX_SEATS: "3" }, ""), 3);
+  assert.equal(seatCapForPaymentLink({}, null), 2);
+  assert.equal(seatCapForPaymentLink({}, undefined), 2);
+});
+
+test("46b. SEAT_RELEASES_PER_YEAR defaults to each purchase's cap and respects explicit overrides", () => {
+  assert.equal(seatReleasesForCap({}, 2), 2, "unset: defaults to 2-seat cap");
+  assert.equal(seatReleasesForCap({}, 10), 10, "unset: defaults to 10-seat cap");
+  assert.equal(seatReleasesForCap({ SEAT_RELEASES_PER_YEAR: "" }, 10), 10);
+  assert.equal(seatReleasesForCap({ SEAT_RELEASES_PER_YEAR: "4" }, 2), 4, "explicit override respected on 2-seat key");
+  assert.equal(seatReleasesForCap({ SEAT_RELEASES_PER_YEAR: "4" }, 10), 4, "explicit override respected on 10-seat key");
+  assert.equal(seatReleasesForCap({ SEAT_RELEASES_PER_YEAR: " 15 " }, 10), 15);
+  assert.equal(seatReleasesForCap({ SEAT_RELEASES_PER_YEAR: "64" }, 10), 64);
+  assert.equal(seatReleasesForCap({ SEAT_RELEASES_PER_YEAR: "0" }, 10), 0, "explicit zero blocks all releases");
+  assert.equal(seatReleasesForCap({ SEAT_RELEASES_PER_YEAR: "abc" }, 10), 10, "invalid value falls back to license cap");
+  assert.equal(seatReleasesForCap({ SEAT_RELEASES_PER_YEAR: "65" }, 10), 10, "above 64 falls back to license cap");
+  assert.equal(seatReleasesForCap({ SEAT_RELEASES_PER_YEAR: "-1" }, 10), 10, "negative falls back to license cap");
+  assert.equal(seatReleasesForCap({ SEAT_RELEASES_PER_YEAR: "2.5" }, 10), 10, "non-integer falls back to license cap");
+});
+
+test("46c. a team-pack purchase activates 10 Macs and refuses the 11th; personal stays at 2; STRIPE_ALLOWED_PAYMENT_LINKS still enforced", async () => {
+  const { privB64 } = await generateEd25519KeyPairB64();
+  const teamKey = "cs_live_teamPackTenSeats0000000000000000046";
+  const env = teamEnv(privB64, "plink_team10");
+  for (let i = 1; i <= 10; i++) {
+    const body = await activateAndGetTicket(env, teamKey, seatHex(i), `198.51.101.${i}`);
+    assert.equal(body.seatsUsed, i);
+    assert.equal(body.maxSeats, 10);
+  }
+  const over = await worker.fetch(makeActivateRequest(teamKey, seatHex(11), "198.51.101.11"), env);
+  assert.equal(over.status, 409);
+  assert.deepEqual(await over.json(), { error: "seat_limit_reached", maxSeats: 10 });
+  const stub = await licStubFor(env, teamKey);
+  assert.equal(stub.sql.exec(`SELECT value FROM meta WHERE key = 'max_seats'`).toArray()[0].value, "10");
+
+  const personalKey = "cs_live_personalLinkTwoSeats000000000000047";
+  const envP = teamEnv(privB64, "plink_personal");
+  const p1 = await activateAndGetTicket(envP, personalKey, seatHex(1), "198.51.101.21");
+  assert.equal(p1.maxSeats, 2);
+  await activateAndGetTicket(envP, personalKey, seatHex(2), "198.51.101.22");
+  const p3 = await worker.fetch(makeActivateRequest(personalKey, seatHex(3), "198.51.101.23"), envP);
+  assert.equal(p3.status, 409);
+  assert.deepEqual(await p3.json(), { error: "seat_limit_reached", maxSeats: 2 });
+  const stubP = await licStubFor(envP, personalKey);
+  assert.equal(stubP.sql.exec(`SELECT value FROM meta WHERE key = 'max_seats'`).toArray()[0].value, "2");
+
+  // Listing a link in PAYMENT_LINK_MAX_SEATS never bypasses STRIPE_ALLOWED_PAYMENT_LINKS.
+  const unallowedKey = "cs_live_teamLinkNotAllowlisted0000000000047b";
+  const envRestricted = teamEnv(privB64, "plink_team10", {
+    STRIPE_ALLOWED_PAYMENT_LINKS: "plink_personal",
+    PAYMENT_LINK_MAX_SEATS: "plink_team10:10",
+  });
+  const denied = await worker.fetch(makeActivateRequest(unallowedKey, seatHex(1), "198.51.101.29"), envRestricted);
+  assert.equal(denied.status, 403);
+  assert.deepEqual(await denied.json(), { error: "invalid_key" });
+});
+
+test("46d. claim_checkout (both /thank-you cache hit and fallbackSearch) resolves and persists team max_seats", async () => {
+  const { privB64 } = await generateEd25519KeyPairB64();
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  // 1) /thank-you -> immediate claim_checkout (uses recentValidSessionCache with cached paymentLink)
+  const handoffFast = "chk_4646aaaa4646bbbb4646cccc46460001";
+  const fastKey = "cs_live_teamClaimFastPathSession00000000461";
+  const envFast = teamEnv(privB64, "plink_team10", {
+    __TEST_FETCH: linkSessionFetch("plink_team10", { created: nowSec - 5, client_reference_id: handoffFast }),
+  });
+  const tyRes = await worker.fetch(
+    new Request(`https://activate.example.com/thank-you?session_id=${fastKey}`, { headers: { "CF-Connecting-IP": "198.51.101.40" } }),
+    envFast
+  );
+  assert.equal(tyRes.status, 200);
+  const claimFast = await worker.fetch(makeClaimCheckoutRequest(handoffFast, seatHex(1), { ip: "198.51.101.41" }), envFast);
+  assert.equal(claimFast.status, 200);
+  const bodyFast = await claimFast.json();
+  assert.equal(bodyFast.status, "activated");
+  assert.equal(bodyFast.maxSeats, 10);
+  assert.equal((await licStubFor(envFast, fastKey))._readRecord().storedMaxSeats, 10);
+
+  // 2) Closed-tab fallbackSearch: true -> list sessions -> verifyKeyWithStore -> mutate persists max_seats = 10
+  const handoffSearch = "chk_4646aaaa4646bbbb4646cccc46460002";
+  const searchKey = "cs_live_teamClaimFallbackSearch000000000462";
+  const envSearch = makePaidEnv(privB64, {
+    STRIPE_ALLOWED_PAYMENT_LINKS: "plink_personal,plink_team10",
+    PAYMENT_LINK_MAX_SEATS: "plink_team10:10",
+    __TEST_FETCH: async (url) => {
+      const u = String(url);
+      if (u.includes("/v1/checkout/sessions?")) {
+        const plink = new URL(u).searchParams.get("payment_link");
+        const data =
+          plink === "plink_team10"
+            ? [{ id: searchKey, object: "checkout.session", status: "complete", client_reference_id: handoffSearch, payment_link: "plink_team10" }]
+            : [];
+        return new Response(JSON.stringify({ object: "list", data, has_more: false }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({ ...PAID_SESSION_JSON, id: searchKey, created: nowSec - 40, client_reference_id: handoffSearch, payment_link: "plink_team10" }),
+        { status: 200 }
+      );
+    },
+  });
+  await seedHandoffFirstSeen(envSearch, handoffSearch, seatHex(1));
+  const claimSearch = await worker.fetch(
+    makeClaimCheckoutRequest(handoffSearch, seatHex(1), { fallbackSearch: true, ip: "198.51.101.42" }),
+    envSearch
+  );
+  assert.equal(claimSearch.status, 200);
+  const bodySearch = await claimSearch.json();
+  assert.equal(bodySearch.maxSeats, 10);
+  assert.equal((await licStubFor(envSearch, searchKey))._readRecord().storedMaxSeats, 10);
+});
+
+test("46e. legacy DO without max_seats falls back to MAX_SEATS; changing or removing PAYMENT_LINK_MAX_SEATS never shrinks an issued license", async () => {
+  const { privB64 } = await generateEd25519KeyPairB64();
+
+  // 1) Legacy record (activated before max_seats existed) without meta.max_seats falls back cleanly to MAX_SEATS
+  const legacyKey = "cs_live_legacyRecordNoMaxSeats00000000000048";
+  const envL = teamEnv(privB64, "plink_personal", { MAX_SEATS: "3" });
+  const leg1 = await activateAndGetTicket(envL, legacyKey, seatHex(1), "198.51.102.1");
+  const stubL = await licStubFor(envL, legacyKey);
+  stubL.sql.exec(`DELETE FROM meta WHERE key = 'max_seats'`);
+  assert.equal(stubL._readRecord().storedMaxSeats, 0);
+  assert.equal(stubL._readRecord().maxSeats, 3);
+  assert.equal(await stubL.readStoredMaxSeats(), null);
+  // Existing-seat re-activation within 1h TTL (no Stripe check) and deactivation use MAX_SEATS fallback
+  const leg1Refresh = await activateAndGetTicket(envL, legacyKey, seatHex(1), "198.51.102.1");
+  assert.equal(leg1Refresh.maxSeats, 3);
+  assert.equal(stubL._readRecord().storedMaxSeats, 0);
+  assert.equal((await worker.fetch(makeDeactivateRequest(legacyKey, seatHex(1), leg1.ticket, "198.51.102.1"), envL)).status, 200);
+  // Filling all 3 legacy fallback seats succeeds and rejects the 4th
+  for (let i = 1; i <= 3; i++) await activateAndGetTicket(envL, legacyKey, seatHex(i), `198.51.102.${i}`);
+  const leg4 = await worker.fetch(makeActivateRequest(legacyKey, seatHex(4), "198.51.102.4"), envL);
+  assert.equal(leg4.status, 409);
+  assert.deepEqual(await leg4.json(), { error: "seat_limit_reached", maxSeats: 3 });
+
+  // 2) Team key activated once with plink_team10:10 -> later shrunk to plink_team10:4 AND removed (""): keeps 10
+  const teamKey = "cs_live_teamCapNeverShrinksOnChange000000049";
+  const env = teamEnv(privB64, "plink_team10");
+  await activateAndGetTicket(env, teamKey, seatHex(1), "198.51.102.11");
+  const stub = await licStubFor(env, teamKey);
+
+  // Operator lowers PAYMENT_LINK_MAX_SEATS to 4 and forces a fresh Stripe re-verification
+  env.PAYMENT_LINK_MAX_SEATS = "plink_team10:4";
+  __resetIsolateStateForTests(env);
+  stub.sql.exec(`UPDATE meta SET value = '0' WHERE key = 'verified_at'`);
+  for (let i = 2; i <= 6; i++) {
+    const body = await activateAndGetTicket(env, teamKey, seatHex(i), `198.51.102.${10 + i}`);
+    assert.equal(body.maxSeats, 10, `seat ${i} still sees persisted cap 10 after PAYMENT_LINK_MAX_SEATS lowered to 4`);
+  }
+  assert.equal(stub.sql.exec(`SELECT value FROM meta WHERE key = 'max_seats'`).toArray()[0].value, "10");
+
+  // Operator removes PAYMENT_LINK_MAX_SEATS completely and forces another Stripe re-verification
+  env.PAYMENT_LINK_MAX_SEATS = "";
+  __resetIsolateStateForTests(env);
+  stub.sql.exec(`UPDATE meta SET value = '0' WHERE key = 'verified_at'`);
+  for (let i = 7; i <= 10; i++) {
+    const body = await activateAndGetTicket(env, teamKey, seatHex(i), `198.51.102.${10 + i}`);
+    assert.equal(body.maxSeats, 10);
+  }
+  const over11 = await worker.fetch(makeActivateRequest(teamKey, seatHex(11), "198.51.102.30"), env);
+  assert.equal(over11.status, 409);
+  assert.deepEqual(await over11.json(), { error: "seat_limit_reached", maxSeats: 10 });
+
+  // 3) License first issued on /thank-you before any Mac activates also locks in max_seats = 10
+  const tyFirstKey = "cs_live_teamThankYouPersistsBeforeAct00049b";
+  const envTy = teamEnv(privB64, "plink_team10");
+  const ty1 = await worker.fetch(
+    new Request(`https://activate.example.com/thank-you?session_id=${tyFirstKey}`, { headers: { "CF-Connecting-IP": "198.51.102.40" } }),
+    envTy
+  );
+  assert.equal(ty1.status, 200);
+  assert.equal(await (await licStubFor(envTy, tyFirstKey)).readStoredMaxSeats(), 10);
+  envTy.PAYMENT_LINK_MAX_SEATS = "plink_team10:3";
+  __resetIsolateStateForTests(envTy);
+  const tyAct1 = await activateAndGetTicket(envTy, tyFirstKey, seatHex(1), "198.51.102.41");
+  assert.equal(tyAct1.maxSeats, 10);
+});
+
+test("46f. proportional SEAT_RELEASES_PER_YEAR: 10-seat vs 2-seat under default and explicit override", async () => {
+  const { privB64 } = await generateEd25519KeyPairB64();
+  const cases = [
+    { label: "10-seat default", link: "plink_team10", extra: {}, budget: 10 },
+    { label: "2-seat default", link: "plink_personal", extra: {}, budget: 2 },
+    { label: "10-seat explicit override 3", link: "plink_team10", extra: { SEAT_RELEASES_PER_YEAR: "3" }, budget: 3 },
+    { label: "2-seat explicit override 3", link: "plink_personal", extra: { SEAT_RELEASES_PER_YEAR: "3" }, budget: 3 },
+    { label: "10-seat explicit override 0", link: "plink_team10", extra: { SEAT_RELEASES_PER_YEAR: "0" }, budget: 0 },
+  ];
+  for (const [idx, c] of cases.entries()) {
+    const key = `cs_live_teamReleaseBudget${idx}00000000000000050`;
+    const env = teamEnv(privB64, c.link, c.extra);
+    let ipN = 0;
+    const ip = () => `198.51.${103 + idx}.${++ipN}`;
+    for (let r = 0; r < c.budget; r++) {
+      const t = await activateAndGetTicket(env, key, seatHex(1), ip());
+      const d = await worker.fetch(makeDeactivateRequest(key, seatHex(1), t.ticket, ip()), env);
+      assert.equal(d.status, 200, `${c.label}: release ${r + 1}`);
+    }
+    const t = await activateAndGetTicket(env, key, seatHex(1), ip());
+    const over = await worker.fetch(makeDeactivateRequest(key, seatHex(1), t.ticket, ip()), env);
+    assert.equal(over.status, 429, `${c.label}: release ${c.budget + 1} must exceed budget ${c.budget}`);
+    assert.equal((await over.json()).error, "release_limit");
+  }
+});
+
+test("46g. eviction fills a team key to its own cap before evicting and respects its release budget", async () => {
+  const { privB64 } = await generateEd25519KeyPairB64();
+  const key = "cs_live_teamEvictionUsesOwnCap00000000000051";
+  const env = teamEnv(privB64, "plink_team10", { PAYMENT_LINK_MAX_SEATS: "plink_team10:3", EVICT_OLDEST_SEAT_AFTER_DAYS: "30" });
+  for (let i = 1; i <= 3; i++) await activateAndGetTicket(env, key, seatHex(i), `198.51.108.${i}`);
+  assert.equal((await worker.fetch(makeActivateRequest(key, seatHex(4), "198.51.108.4"), env)).status, 409);
+  const stub = await licStubFor(env, key);
+  stub.sql.exec(`UPDATE seats SET created_at = ? WHERE seat = ?`, Date.now() - 35 * 86_400_000, seatHex(1));
+  const a4 = await activateAndGetTicket(env, key, seatHex(4), "198.51.108.5");
+  assert.equal(a4.seatsUsed, 3);
+  assert.equal(a4.maxSeats, 3);
+});
+
+test("46h. /thank-you and the backup email reflect the team cap and expire only once all team seats are claimed", async () => {
+  const { privB64 } = await generateEd25519KeyPairB64();
+  const key = "cs_live_teamThankYouNamesTenMacs00000000052";
+  const { env, resendCalls } = makeBackupEmailEnv(privB64, "team@example.com", () =>
+    new Response(JSON.stringify({ id: "email_team" }), { status: 200 })
+  );
+  env.PAYMENT_LINK_MAX_SEATS = "plink_team10:3";
+  const base = env.__TEST_FETCH;
+  env.__TEST_FETCH = async (url, init) => {
+    const res = await base(url, init);
+    if (String(url) === "https://api.resend.com/emails") return res;
+    return new Response(JSON.stringify({ ...(await res.json()), payment_link: "plink_team10" }), { status: 200 });
+  };
+  const r = await loadThankYouAndWait(env, key, "198.51.109.1");
+  assert.equal(r.status, 200);
+  const html = await r.text();
+  assert.ok(html.includes("License Key (up to 3 Macs):"));
+  assert.ok(html.includes(key));
+  assert.match(html, /var seatCap = 3;/);
+  assert.equal(resendCalls.length, 1);
+  assert.ok(resendCalls[0].body.text.includes("valid on up to 3 Macs"));
+  assert.ok(resendCalls[0].body.html.includes("Valid on up to 3 Macs."));
+
+  // After 2 seats are claimed (< 3), /thank-you still embeds the key even if PAYMENT_LINK_MAX_SEATS was shrunk
+  env.PAYMENT_LINK_MAX_SEATS = "plink_team10:2";
+  await activateAndGetTicket(env, key, seatHex(1), "198.51.109.2");
+  await activateAndGetTicket(env, key, seatHex(2), "198.51.109.3");
+  const rMid = await loadThankYouAndWait(env, key, "198.51.109.4");
+  assert.ok((await rMid.text()).includes(key), "2 of 3 seats claimed: key still embedded");
+
+  // Once the 3rd seat is claimed, /thank-you hides the key in HTML
+  await activateAndGetTicket(env, key, seatHex(3), "198.51.109.5");
+  const rFull = await loadThankYouAndWait(env, key, "198.51.109.6");
+  const fullHtml = await rFull.text();
+  assert.equal(fullHtml.includes(key), false, "3 of 3 seats claimed: key hidden in HTML");
+  assert.ok(fullHtml.includes("License Key (up to 3 Macs):"));
+});
+
+test("46i. recover email reads persisted meta.max_seats first, leaves untouched DOs empty, and formats uniform vs mixed caps", async () => {
+  const { privB64 } = await generateEd25519KeyPairB64();
+  const email = "mixed@example.com";
+  const personal = "cs_live_recoverMixedPersonal000000000000053";
+  const team = "cs_live_recoverMixedTeamPack000000000000054";
+  const { env, calls } = makeRecoveryEnv(
+    privB64,
+    { [email]: [paidSession(personal, email), paidSession(team, email, { payment_link: "plink_team10" })] },
+    { STRIPE_ALLOWED_PAYMENT_LINKS: "plink_myapp_usd,plink_team10", PAYMENT_LINK_MAX_SEATS: "plink_team10:10" }
+  );
+  // Activate `team` once so meta.max_seats = 10 is persisted, then shrink PAYMENT_LINK_MAX_SEATS to 4 before recovery
+  const baseFetch = env.__TEST_FETCH;
+  env.__TEST_FETCH = async (url, init) => {
+    if (String(url).includes(`/v1/checkout/sessions/${team}`)) {
+      return new Response(JSON.stringify({ ...PAID_SESSION_JSON, id: team, payment_link: "plink_team10" }), { status: 200 });
+    }
+    return baseFetch(url, init);
+  };
+  await activateAndGetTicket(env, team, seatHex(1), "198.51.110.1");
+  env.PAYMENT_LINK_MAX_SEATS = "plink_team10:4";
+  __resetIsolateStateForTests(env);
+
+  const { ctx, flush } = makeWaitUntilCtx();
+  assert.equal((await worker.fetch(makeRecoverRequest(email, "198.51.110.2"), env, ctx)).status, 200);
+  await flush();
+  assert.equal(calls.resend.length, 1);
+  const { text, html } = calls.resend[0].body;
+  assert.ok(text.includes(`License key (up to 2 Macs): ${personal}`));
+  assert.ok(text.includes(`License key (up to 10 Macs): ${team}`), "recovery reads persisted max_seats=10 first");
+  assert.ok(text.includes("Each key works on the number of Macs shown with it."));
+  assert.ok(html.includes("License Key (up to 10 Macs)") && html.includes("License Key (up to 2 Macs)"));
+  assert.equal(html.includes("Valid on up to"), false);
+  assert.equal((await licStubFor(env, personal))._hasSchema(), false, "untouched personal key DO creates zero tables during recovery");
+
+  const solo = "recover-solo@example.com";
+  const soloKey = "cs_live_recoverSoloPersonal0000000000000055";
+  const one = makeRecoveryEnv(privB64, { [solo]: [paidSession(soloKey, solo)] }, { PAYMENT_LINK_MAX_SEATS: "plink_team10:10" });
+  const w = makeWaitUntilCtx();
+  assert.equal((await worker.fetch(makeRecoverRequest(solo, "198.51.110.9"), one.env, w.ctx)).status, 200);
+  await w.flush();
+  assert.ok(one.calls.resend[0].body.text.includes("Each key works on up to 2 Macs."));
+  assert.ok(one.calls.resend[0].body.html.includes("Valid on up to 2 Macs."));
 });
 
 test("44. docs/integrating.md Node verifier matches the golden vectors and rejects revoked tags and loose issued values", async () => {

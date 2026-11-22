@@ -31,8 +31,12 @@ STRIPE_SECRET_KEY="rk_test_placeholder"
 # Unset or shorter means the erase action answers 501 erase_unconfigured.
 # ADMIN_TOKEN="<RANDOM_TOKEN_AT_LEAST_32_CHARACTERS>"
 
+# Optional: per-Payment-Link seat caps (1 to 64) for multi-seat team/corporate packs sold alongside personal links.
+# Unlisted links fall back to MAX_SEATS. Also include team plink_... IDs in STRIPE_ALLOWED_PAYMENT_LINKS when set.
+# PAYMENT_LINK_MAX_SEATS="plink_team10:10,plink_corp25:25"
+
 # Optional: seat releases (deactivations plus evictions) per purchase per rolling 365 days, 0 to 64.
-# Defaults to MAX_SEATS. Normally set in worker/wrangler.jsonc "vars"; uncomment to override locally.
+# Unset defaults to each purchase's resolved seat cap (10 for a 10-seat pack, 2 for MAX_SEATS=2); set to override.
 # SEAT_RELEASES_PER_YEAR="2"
 
 # POST_RATE_LIMITER is an optional rate-limit binding, not a variable: it cannot be set here.

@@ -50,6 +50,8 @@ npx wrangler -c worker/wrangler.jsonc secret put STRIPE_ALLOWED_PAYMENT_LINKS
 # Example: plink_1AbCdEfGhIjKlMnO,plink_1PqRsTuVwXyZ0123
 ```
 
+To sell multi-seat packs (for example 5-seat or 10-seat team licenses) alongside personal licenses on the same Worker, also set `PAYMENT_LINK_MAX_SEATS` in `worker/wrangler.jsonc` `"vars"` as comma-separated `<plink_id>:<seats>` pairs (`1..64`, for example `"plink_team10:10,plink_corp25:25"`), and include those `plink_...` IDs in `STRIPE_ALLOWED_PAYMENT_LINKS`. The Worker resolves the cap from the verified Stripe session's `payment_link`, persists it once in `SeatCoordinator` (`meta.max_seats`), and defaults `SEAT_RELEASES_PER_YEAR` to each license's resolved `maxSeats` when `SEAT_RELEASES_PER_YEAR` is left unset.
+
 ## 4. Testing with Stripe Test Mode
 
 1. Set `STRIPE_SECRET_KEY` to a test restricted key (`rk_test_...` with the same four Read scopes).
