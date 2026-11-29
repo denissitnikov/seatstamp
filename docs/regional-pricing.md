@@ -1,6 +1,6 @@
 # Optional Regional Pricing (PPP Payment Links)
 
-Stripe Payment Links let you create per-currency links (for example `$19` USD, `18 €` EUR, `¥2,200` JPY, `₹999` INR) without running a geo-IP service.
+Stripe Payment Links let you create per-currency links (for example `$19` USD, `19 €` EUR, `¥2,480` JPY, `₹999` INR) without running a geo-IP service.
 
 `RegionalPricing` in `Sources/SeatStamp/RegionalPricing.swift` is optional. If you use a single USD price worldwide, skip it and link directly to your primary `buy.stripe.com` URL.
 

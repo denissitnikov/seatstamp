@@ -8,7 +8,7 @@ Add a free trial and one-time paid licenses to a Mac app you sell on your own we
 
 ## Why I built it
 
-I built this for [SlideTab](https://slidetab.app), my macOS window switcher. I wanted a simple deal for buyers: try it free for 30 days, then pay once to use it on 2 Macs.
+I built this for [SlideTab](https://slidetab.app), my macOS window switcher. I wanted a simple deal for buyers: try it free for 14 days, then pay once to use it on 2 Macs.
 
 Window switchers can't go in the Mac App Store (Apple doesn't allow the system access they need there), so I had to sell it myself. The usual options were:
 
@@ -45,7 +45,7 @@ The diagram, the design decisions, and the wire format are in [`docs/architectur
 
 |  | SeatStamp | Paddle, Lemon Squeezy | Gumroad | Keygen |
 |---|---|---|---|---|
-| Fee on a $9 sale | Stripe's fee only (about $0.56 for a US card) | 5% + $0.50 (about $0.95) | 10% + $0.50, plus card processing | Monthly plan, plus your payment provider's fee |
+| Fee on a $19 sale | Stripe's fee only (about $0.85 for a US card) | 5% + $0.50 (about $1.45) | 10% + $0.50, plus card processing | Monthly plan, plus your payment provider's fee |
 | Monthly cost | $0 (Cloudflare and Stripe free plans) | $0 | $0 | Paid plans, or self-host |
 | Who handles VAT and sales tax | You (Stripe Tax can help) | They do, as merchant of record | They do | You |
 | Who holds customer data | Stripe only | The platform | The platform | Keygen and your payment provider |
@@ -104,7 +104,7 @@ In Xcode, use **File > Add Package Dependencies...**, or in `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/denissitnikov/seatstamp.git", from: "1.0.0")
+    .package(url: "https://github.com/denissitnikov/seatstamp.git", from: "1.1.0")
 ],
 targets: [
     .executableTarget(name: "MyApp", dependencies: [
